@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - run: pacman -Syu --noconfirm --needed git python shellcheck gitleaks
+      - run: pacman -Syu --noconfirm --needed git diffutils python shellcheck gitleaks
       - uses: actions/checkout@v7
       - name: ShellCheck
         run: shellcheck -S warning bin/*
