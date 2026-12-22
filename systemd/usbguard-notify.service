@@ -1,0 +1,13 @@
+[Unit]
+Description=Notify about blocked USB devices and offer allow actions
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/usbguard-notify
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

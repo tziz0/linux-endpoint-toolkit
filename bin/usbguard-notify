@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# usbguard-notify -- offer to always allow each blocked USB device.
+# watch -e double-forks handlers; shared atomic claims deduplicate their events.
+set -euo pipefail
+
+escape_markup() {
+  local value=$1
+  value=${value//&/\&amp;}
+  value=${value//</\&lt;}
+  value=${value//>/\&gt;}
+  printf '%s' "$value"
+}
+
+critical() {
+  printf 'usbguard-notify: %s\n' "$1" >&2
+  notify-send -u critical -- 'USBGuard operation failed' "$(escape_markup "$1")"
+}
+
+usbguard_call() {
+  local output
+  if output=$(usbguard "$@" 2>&1); then
+    return 0
+  fi
+  critical "usbguard $1 failed: $output"
+  return 1
+}
+
+# Tokenize without evaluating anything. Keep original spelling, including every
+# backslash and quoted space, so removing attributes cannot change device identity.
+parse_rule() {
+  local input=$1 token='' quoted=0 escaped=0 char i key value item
+  local -a tokens=() interfaces=() labels=()
+  for ((i=0; i<${#input}; i++)); do
+    char=${input:i:1}
+    if (( escaped )); then
+      token+=$char; escaped=0
+    elif [[ $char == \\ && $quoted == 1 ]]; then
+      token+=$char; escaped=1
+    elif [[ $char == '"' ]]; then
+      token+=$char; quoted=$((1-quoted))
+    elif [[ $char == [[:space:]] && $quoted == 0 ]]; then
+      if [[ -n $token ]]; then tokens+=("$token"); token=''; fi
+    else
+      token+=$char
+    fi
+  done
+  (( quoted == 0 && escaped == 0 )) || return 1
+  [[ -z $token ]] || tokens+=("$token")
+  [[ ${tokens[0]:-} == block ]] || return 1
+  allow_rule=allow device_name='USB device' product=unknown
+  local keyboard=0 other_class=0
+  for ((i=1; i<${#tokens[@]}; )); do
+    key=${tokens[i]}; i=$((i+1))
+    (( i < ${#tokens[@]} )) || return 1
+    value=${tokens[i]}; i=$((i+1))
+    # Device serialization uses a bare value or { values }; also accept explicit
+    # set operators rather than accidentally treating one as an attribute name.
+    case $value in
+      all-of|one-of|none-of|equals|equals-ordered|match-all)
+        (( i < ${#tokens[@]} )) || return 1
+        value+=" ${tokens[i]}"; i=$((i+1)) ;;
+    esac
+    if [[ $value == *'{' ]]; then
+      while (( i < ${#tokens[@]} )) && [[ ${tokens[i]} != '}' ]]; do
+        value+=" ${tokens[i]}"; i=$((i+1))
+      done
+      (( i < ${#tokens[@]} )) || return 1
+      value+=' }'; i=$((i+1))
+    fi
+    case $key in
+      via-port|parent-hash) continue ;;
+      id) product=$value ;;
+      name)
+        device_name=${value#\"}; device_name=${device_name%\"}
+        device_name=${device_name//\\\"/\"}
+        device_name=${device_name//\\\\/\\} ;;
+      with-interface)
+        # Split only this attribute's unquoted interface values, never the name.
+        read -r -a interfaces <<< "$value"
+        for item in "${interfaces[@]}"; do
+          item=${item,,}
+          case $item in
+            03:01:01) keyboard=1; labels+=('keyboard (HID)') ;;
+            03:*) labels+=('human interface device (HID)') ;;
+            08:*) other_class=1; labels+=('storage') ;;
+            09:*) other_class=1; labels+=('USB hub') ;;
+            0e:*) other_class=1; labels+=('video') ;;
+            01:*) other_class=1; labels+=('audio') ;;
+            e0:*) other_class=1; labels+=('wireless') ;;
+            02:*|0a:*) other_class=1; labels+=('network') ;;
+            [[:xdigit:]][[:xdigit:]]:*) other_class=1; labels+=("interface $item") ;;
+          esac
+        done ;;
+    esac
+    allow_rule+=" $key $value"
+  done
+  local joined='' label
+  for label in "${labels[@]}"; do
+    [[ ", $joined, " == *", $label, "* ]] || joined+="${joined:+, }$label"
+  done
+  body="$product, ${joined:-unknown interfaces}"
+  if (( keyboard && other_class )); then
+    body+=$'\nWarning: claims a keyboard plus another USB class (possible BadUSB).'
+  fi
+}
+
+rotate_generation() {
+  local tmp
+  if tmp=$(mktemp "$USBGUARD_NOTIFY_STATE/.gen.XXXXXXXX") &&
+     printf '%s\n' "${tmp##*/}" > "$tmp" &&
+     mv -fT -- "$tmp" "$USBGUARD_NOTIFY_STATE/gen"; then
+    return 0
+  fi
+  rm -f -- "${tmp:-}" "$USBGUARD_NOTIFY_STATE/gen"
+  critical "Cannot record the USBGuard connection generation"
+  return 1
+}
+
+blocked_device() {
+  local id=$1 rule=$2 action allow_rule device_name product body gen cur_gen current_devices line matched=0
+  [[ $id =~ ^[0-9]+$ ]] || return 0
+  gen=$(cat -- "$USBGUARD_NOTIFY_STATE/gen" 2>/dev/null) || return 0
+  # Claims remain for this connection, including after dismissal.
+  if ! mkdir -- "$USBGUARD_NOTIFY_STATE/$id" 2>/dev/null; then
+    [[ -d $USBGUARD_NOTIFY_STATE/$id ]] && return 0
+    critical "Cannot claim notification for USB device $id"
+    return 1
+  fi
+  if ! parse_rule "$rule"; then
+    critical "Cannot parse blocked USB device $id: $rule"
+    return 1
+  fi
+  # "default" is the action a click on the popup fires, so this also works with
+  # notification daemons that draw no buttons.
+  if ! action=$(notify-send -u critical -A 'default=Always allow' -- \
+      "USB blocked: $device_name" \
+      "$(escape_markup "$body")"$'\n''Click to always allow.'); then
+    critical "Could not display notification for USB device $id"
+    return 1
+  fi
+  [[ $action == default ]] || return 0 # Dismissal leaves the device blocked.
+  cur_gen=$(cat -- "$USBGUARD_NOTIFY_STATE/gen" 2>/dev/null) || return 0
+  [[ -n $gen && $cur_gen == "$gen" ]] || return 0
+  current_devices=$(usbguard list-devices -b 2>/dev/null) || return 0
+  while IFS= read -r line; do
+    if [[ $line =~ ^([0-9]+):[[:space:]]+(.+)$ &&
+          ${BASH_REMATCH[1]} == "$id" && ${BASH_REMATCH[2]} == "$rule" ]]; then
+      matched=1
+      break
+    fi
+  done <<< "$current_devices"
+  (( matched )) || return 0
+  # The query can span a reconnect, so check again before changing policy.
+  cur_gen=$(cat -- "$USBGUARD_NOTIFY_STATE/gen" 2>/dev/null) || return 0
+  [[ $cur_gen == "$gen" ]] || return 0
+  usbguard_call append-rule "$allow_rule" || return 1
+  usbguard_call allow-device "$id"
+}
+
+# A stick pulled too early fails silently: only the kernel log records it, and
+# usually a moment after the device goes. The log line doesn't name the USB
+# device, so this reports what it saw rather than blaming this one outright.
+storage_removed() {
+  sleep 3
+  journalctl -k -q --since=-30s --grep='writeback error|lost sync page write' -n 1 >/dev/null || return 0
+  notify-send -u critical -- 'USB stick may have been removed too early' \
+    'A write failed as it came out, so the last copy to it may be incomplete. Plug it back in and copy again.'
+}
+
+# The watch process inherits our private state path and the session environment.
+# Its IPC.Connected callback runs after subscription: enumerate there to cover
+# startup/reconnect devices without a list-before-watch gap.
+if [[ -n ${USBGUARD_NOTIFY_STATE:-} && -n ${USBGUARD_IPC_SIGNAL:-} ]]; then
+  case $USBGUARD_IPC_SIGNAL in
+    IPC.Connected)
+      # Ids are only unique per daemon run, so claims end with the connection.
+      rotate_generation
+      for claim in "$USBGUARD_NOTIFY_STATE"/[0-9]*; do
+        [[ ! -d $claim ]] || rmdir -- "$claim" 2>/dev/null || :
+      done
+      if devices=$(usbguard list-devices -b 2>&1); then
+        while IFS= read -r line; do
+          if [[ $line =~ ^([0-9]+):[[:space:]]+(block[[:space:]].*)$ ]]; then
+            blocked_device "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" &
+          fi
+        done <<< "$devices"
+        wait
+      else
+        critical "usbguard list-devices failed: $devices"
+        exit 1
+      fi ;;
+    Device.PresenceChanged|Device.PolicyChanged|Device.PolicyApplied)
+      if [[ ${USBGUARD_DEVICE_EVENT:-} == Remove && ${USBGUARD_DEVICE_RULE:-} == *' 08:'* ]]; then
+        storage_removed
+      fi
+      if [[ ${USBGUARD_DEVICE_TARGET_NEW:-${USBGUARD_DEVICE_TARGET:-}} == block ]]; then
+        # An insert is announced as blocked before the daemon applies its rules;
+        # a device an allow rule already covers flips about 150 ms later. Only a
+        # device that is not allowed once that settles gets the popup.
+        if [[ $USBGUARD_IPC_SIGNAL == Device.PresenceChanged ]]; then
+          sleep 1
+          if usbguard list-devices 2>/dev/null | grep "^${USBGUARD_DEVICE_ID:-x}: allow " >/dev/null; then
+            exit 0
+          fi
+        fi
+        blocked_device "${USBGUARD_DEVICE_ID:-}" "${USBGUARD_DEVICE_RULE:-}"
+      fi ;;
+  esac
+  exit 0
+fi
+
+USBGUARD_NOTIFY_STATE=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/usbguard-notify.XXXXXXXX")
+export USBGUARD_NOTIFY_STATE
+watch_pid=''
+# ShellCheck does not follow the EXIT trap installed below.
+# shellcheck disable=SC2329
+cleanup() {
+  trap - EXIT
+  if [[ -n $watch_pid ]]; then
+    kill "$watch_pid" 2>/dev/null || :
+    wait "$watch_pid" 2>/dev/null || :
+  fi
+  rm -f -- "$USBGUARD_NOTIFY_STATE/watch.stderr" "$USBGUARD_NOTIFY_STATE/gen"
+  local tmp
+  for tmp in "$USBGUARD_NOTIFY_STATE"/.gen.*; do
+    [[ ! -f $tmp ]] || rm -f -- "$tmp"
+  done
+  local claim
+  for claim in "$USBGUARD_NOTIFY_STATE"/[0-9]*; do
+    [[ ! -d $claim ]] || rmdir -- "$claim"
+  done
+  rmdir -- "$USBGUARD_NOTIFY_STATE"
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+rotate_generation
+usbguard watch -w -e "$(readlink -f -- "$0")" 2>"$USBGUARD_NOTIFY_STATE/watch.stderr" &
+watch_pid=$!
+if wait "$watch_pid"; then
+  watch_pid=''
+  critical "usbguard watch exited unexpectedly: $(cat "$USBGUARD_NOTIFY_STATE/watch.stderr")"
+else
+  watch_pid=''
+  critical "usbguard watch failed: $(cat "$USBGUARD_NOTIFY_STATE/watch.stderr")"
+fi
+exit 1

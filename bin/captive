@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# captive -- reach a Wi-Fi login page when DNS is encrypted.
+# Cafe and hotel networks block encrypted DNS until you log in, so their page
+# never loads. This hands the Wi-Fi link the network's own DNS at runtime, opens the
+# page, and reverts when the internet answers, the network changes, the terminal
+# closes, or 5 minutes pass. Nothing is written to disk, and a reboot clears it too.
+# The DNS window runs as root, so its revert can't lose sudo mid-wait.
+set -euo pipefail
+
+probe=${CAPTIVE_PROBE:-http://connectivitycheck.gstatic.com/generate_204}
+online() { [[ $(curl -s -o /dev/null -m 4 -w '%{http_code}' "$probe" || :) == 204 ]]; }
+
+if (( EUID != 0 )); then
+  if online; then
+    echo 'Already online, no login page to reach.'
+    exit 0
+  fi
+  sudo -v
+  # Opens after the root half below has swapped the DNS in.
+  (sleep 2; xdg-open http://neverssl.com) >/dev/null 2>&1 &
+  exec sudo "$0"
+fi
+
+route=$(ip route show default | head -n 1)
+dev=$(awk '{print $5}' <<<"$route")
+[[ -n $dev ]] || { echo 'captive: not connected to a network.' >&2; exit 1; }
+servers=$(nmcli -g DHCP4.OPTION device show "$dev" | grep -oP '(?<![a-z_])domain_name_servers = \K[0-9. ]+' || :)
+[[ -n $servers ]] || { echo 'captive: this network gave no DNS server, nothing changed.' >&2; exit 1; }
+
+restore() {
+  trap - EXIT
+  resolvectl revert "$dev" && return
+  echo "captive: DNS is still on the network's servers. Run: sudo resolvectl revert $dev" >&2
+  exit 1
+}
+trap restore EXIT
+trap 'exit 130' INT TERM HUP
+# shellcheck disable=SC2086 # one argument per server
+resolvectl dns "$dev" $servers
+resolvectl domain "$dev" '~.'
+resolvectl flush-caches
+
+echo 'Log in on the page that opens. DNS is unfiltered until the internet answers.'
+until online; do
+  if (( SECONDS >= 300 )); then
+    restore
+    echo 'No internet after 5 minutes, back on the normal DNS. Run captive again to retry.' >&2
+    exit 1
+  fi
+  if [[ $(ip route show default | head -n 1) != "$route" ]]; then
+    restore
+    echo 'The network changed, back on the normal DNS. Run captive again if it needs a login too.' >&2
+    exit 1
+  fi
+  sleep 5
+done
+restore
+echo 'Online, back on the normal DNS.'

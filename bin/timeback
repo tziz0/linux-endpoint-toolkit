@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# timeback: get a file or folder back from the snapper snapshots of /home.
+#   timeback PATH           list the snapshots holding PATH, newest first
+#   timeback PATH NUMBER    copy that version back. It lands at PATH if PATH is
+#                           gone, otherwise at PATH.timeback-NUMBER; nothing is
+#                           ever overwritten.
+set -euo pipefail
+# The snapshotted folder; the tests point this at a scratch tree.
+root=${TIMEBACK_ROOT:-/home}
+snaps=$root/.snapshots
+
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+(( $# == 1 || $# == 2 )) || usage
+[[ $1 != -* ]] || usage
+
+# A symlink is restored as the link itself, so only its parent is resolved.
+if [[ -L ${1%/} ]]; then
+  path=$(realpath -m -- "$(dirname -- "$1")")/$(basename -- "$1")
+else
+  path=$(realpath -m -- "$1")
+fi
+[[ $path == "$root"/* && $path != "$snaps"/* ]] || { echo "timeback: $path is not under $root" >&2; exit 2; }
+rel=${path#"$root"/}
+
+if (( $# == 2 )); then
+  [[ $2 =~ ^[0-9]+$ ]] || usage
+  src=$snaps/$2/snapshot/$rel
+  [[ -e $src || -L $src ]] || { echo "timeback: snapshot $2 has no $path" >&2; exit 1; }
+  dest=$path
+  if [[ -e $dest || -L $dest ]]; then dest=$path.timeback-$2; fi
+  [[ ! -e $dest && ! -L $dest ]] || { echo "timeback: $dest already exists" >&2; exit 1; }
+  mkdir -p -- "$(dirname -- "$dest")"
+  # Stage, then publish atomically: a sync tool or an editor may create $dest
+  # while a large copy runs, and that file must win.
+  stage=$(mktemp -d "$(dirname -- "$dest")/.timeback.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  cp -a --reflink=auto -- "$src" "$stage/item"
+  mv -T --update=none-fail -- "$stage/item" "$dest" || { echo "timeback: $dest appeared during the copy; left it alone" >&2; exit 1; }
+  echo "restored $dest"
+  exit 0
+fi
+
+found=0
+while read -r n; do
+  src=$snaps/$n/snapshot/$rel
+  [[ -e $src || -L $src ]] || continue
+  # A snapshot being created or cleaned up may lack these; older ones still count.
+  when=$(date -r "$snaps/$n/info.xml" '+%F %H:%M' 2>/dev/null) || continue
+  size=$(stat -c %s -- "$src" 2>/dev/null) || continue
+  if [[ -d $src ]]; then state=folder
+  elif [[ ! -e $path ]]; then state="$size bytes"
+  elif cmp -s -- "$src" "$path"; then state="same as now"
+  else state="$size bytes, differs"
+  fi
+  found=1
+  printf '%6s  %s  %s\n' "$n" "$when" "$state"
+done < <(find "$snaps" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -E '^[0-9]+$' | sort -rn)
+(( found )) || { echo "timeback: no snapshot holds $path" >&2; exit 1; }
